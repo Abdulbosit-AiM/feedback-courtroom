@@ -12,8 +12,8 @@
 	"d1_databases": [
 		{
 			"binding": "DB",
-			"database_name": "courtroom-db",
-			"database_id": "7e983c75-89aa-4e36-9e32-98f455838242"
+			"database_name": "feedback-courtroom-prod",
+			"database_id": "0d4f2091-1f7b-4e8a-bd72-6d137fef7ba9"
 		},
 		{
 			"binding": "DB_prod",
