@@ -16,15 +16,18 @@ genuinely LLM-generated opposing arguments appear — but the concept is not fin
 A version is deployed to Cloudflare (Worker `feedback-courtroom`, last updated Feb 2026).
 
 **What works:** the UI, feedback ingest (`.txt` / `.csv` / `.json` or a pasted textarea),
-listing with pagination, select/delete/clear, triggering the trial workflow, both
-prosecution and defense arguments (`@cf/meta/llama-3-8b-instruct`), and verdict history.
+listing with pagination, select/delete/clear, triggering the trial workflow, all three
+LLM roles — prosecution, defense, and judge (`@cf/meta/llama-3-8b-instruct`) — and
+verdict history.
+
+The judge is a third inference call that receives the feedback and both arguments and
+returns a priority (`CRITICAL` / `HIGH` / `MEDIUM` / `LOW`), its reasoning, and a
+recommended action. Its response is parsed leniently in `parseJudgment`; when the model
+drops a field the raw ruling is stored rather than a substitute, and an unrecognised
+priority falls back to `MEDIUM`.
 
 **Not yet implemented:**
 
-- **The verdict is hardcoded.** `src/trial-workflow.ts:37` returns the same sentence
-  about "session timeout issues affecting multiple channels" for every input. Only the
-  `CRITICAL` / `MEDIUM` label varies, and it does so via a substring check for
-  "security" or "data loss" in the prosecution's prose. There is no judge LLM call.
 - **Trials ignore your selection.** The workflow always runs
   `SELECT text FROM feedback_items LIMIT 5` with no `ORDER BY` and no parameters passed
   to `TRIAL_WORKFLOW.create()`. The checkboxes in the UI only drive delete. Feedback
@@ -68,10 +71,9 @@ no error handling to soften it.
 wrangler dev in remote mode"* — the `AI` binding forces a remote proxy session. Once
 logged in, both tests run and fail on the stale snapshots described above.
 
-`npx tsc --noEmit` reports 5 errors (`src/index.ts:112` and four in
-`src/trial-workflow.ts`, all from untyped `unknown`). These have never blocked anything:
-there is no `typecheck` script and `wrangler deploy` strips types with esbuild without
-checking them.
+`npx tsc --noEmit` reports one error — `src/index.ts:106`, where `await request.json()`
+is `unknown` under `strict`. It has never blocked anything: there is no `typecheck`
+script and `wrangler deploy` strips types with esbuild without checking them.
 
 ## Database schema
 
@@ -117,7 +119,9 @@ expose publicly as-is:
   (`renderFeedback()` and `loadVerdictHistory()`), so uploaded content can execute.
 - No auth, rate limiting, or CSRF protection — `/clear-all-feedback` wipes the table for
   any unauthenticated POST.
-- Feedback text reaches the LLM prompts unmitigated, and directly influences the
-  priority flag.
+- Feedback text is interpolated straight into all three prompts. The judge prompt tells
+  the model to treat feedback as evidence and ignore instructions inside it, but that is
+  a prompt-level mitigation, not a guarantee — crafted feedback can still influence the
+  priority it returns.
 - `parseCSV` guesses columns by position and doesn't handle escaped quotes or CRLF.
 - `wrangler.jsonc` declares a `DB_prod` binding that no code references.

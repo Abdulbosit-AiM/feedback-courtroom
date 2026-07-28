@@ -1,12 +1,6 @@
-import { TrialWorkflow } from './trial-workflow';
+import { TrialWorkflow, type Env } from './trial-workflow';
 
 export { TrialWorkflow };
-
-interface Env {
-  DB: D1Database;
-  AI: any;
-  TRIAL_WORKFLOW: Workflow;
-}
 
 function parseCSV(content: string): Array<{text: string, source: string}> {
   const lines = content.split('\n').filter(l => l.trim());
