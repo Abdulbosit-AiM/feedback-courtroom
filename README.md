@@ -26,16 +26,16 @@ recommended action. Its response is parsed leniently in `parseJudgment`; when th
 drops a field the raw ruling is stored rather than a substitute, and an unrecognised
 priority falls back to `MEDIUM`.
 
+The UI tracks each trial by its Workflow instance ID rather than watching the verdicts
+table, so concurrent or back-to-back trials can't show each other's results, and a
+failed workflow reports its error instead of silently timing out.
+
 **Not yet implemented:**
 
 - **Trials ignore your selection.** The workflow always runs
   `SELECT text FROM feedback_items LIMIT 5` with no `ORDER BY` and no parameters passed
   to `TRIAL_WORKFLOW.create()`. The checkboxes in the UI only drive delete. Feedback
   beyond those 5 arbitrary rows never reaches the AI.
-- **Second and later trials may show stale results.** `runTrial()` polls `/verdict`,
-  which returns the newest verdict overall rather than the one from this run, so the
-  first poll can return the previous trial's output and declare "Trial complete". The
-  `instanceId` returned by `/run-trial` is discarded rather than used to check status.
 - **Tests are untouched template scaffolding.** `test/index.spec.ts` still asserts the
   `create-cloudflare` "Hello World!" snapshots and fails. There is no coverage of
   `parseCSV`, the routes, or the workflow.
@@ -106,7 +106,8 @@ CREATE TABLE verdicts (
 | `/feedback` | GET | All feedback items as JSON |
 | `/delete-feedback` | POST | Delete by ID — `{"ids": [1, 2]}` |
 | `/clear-all-feedback` | POST | Delete every feedback item |
-| `/run-trial` | POST | Start a `TrialWorkflow` instance |
+| `/run-trial` | POST | Start a `TrialWorkflow` instance, returns its `instanceId` |
+| `/trial-status` | GET | Status and result of one instance — `?id=<instanceId>` |
 | `/verdict` | GET | The most recent verdict |
 | `/verdicts` | GET | Full verdict history |
 

@@ -128,6 +128,23 @@ export default {
       });
     }
 
+    if (url.pathname === '/trial-status' && request.method === 'GET') {
+      const id = url.searchParams.get('id');
+      if (!id) {
+        return Response.json({ error: 'Missing id parameter' }, { status: 400 });
+      }
+
+      let instance;
+      try {
+        instance = await env.TRIAL_WORKFLOW.get(id);
+      } catch {
+        return Response.json({ error: 'Unknown trial instance' }, { status: 404 });
+      }
+
+      const { status, output, error } = await instance.status();
+      return Response.json({ status, output, error });
+    }
+
     if (url.pathname === '/verdict' && request.method === 'GET') {
       const result = await env.DB.prepare(
         'SELECT * FROM verdicts ORDER BY created_at DESC LIMIT 1'
@@ -483,32 +500,59 @@ function getHTML() {
       await loadFeedback();
     }
 
+    const TERMINAL_FAILURES = ['errored', 'terminated'];
+
     async function runTrial() {
-      document.getElementById('status').textContent = 'Trial in session...';
+      const statusEl = document.getElementById('status');
+      statusEl.textContent = 'Convening trial...';
       document.getElementById('prosecution-arg').textContent = 'Preparing arguments...';
       document.getElementById('defense-arg').textContent = 'Preparing arguments...';
       document.getElementById('verdict-text').textContent = 'Deliberating...';
-      
-      await fetch('/run-trial', { method: 'POST' });
-      
+
+      const started = await fetch('/run-trial', { method: 'POST' }).then(r => r.json());
+      if (!started.instanceId) {
+        statusEl.textContent = 'Could not start the trial';
+        return;
+      }
+
+      // Poll this specific instance. Reading the newest verdict row instead would
+      // return the previous trial's result while this one is still arguing.
       let attempts = 0;
+      let lastStatus = 'queued';
       const pollInterval = setInterval(async () => {
         attempts++;
-        const res = await fetch('/verdict');
+        const res = await fetch(\`/trial-status?id=\${encodeURIComponent(started.instanceId)}\`);
         const data = await res.json();
-        
-        if (data.verdict) {
+        lastStatus = data.status || lastStatus;
+
+        if (data.status === 'complete') {
           clearInterval(pollInterval);
-          document.getElementById('status').textContent = 'Trial complete';
-          document.getElementById('prosecution-arg').textContent = data.prosecution;
-          document.getElementById('defense-arg').textContent = data.defense;
-          document.getElementById('verdict-text').textContent = data.verdict;
-          await loadVerdictHistory();
+          await renderTrialResult(data.output);
+        } else if (TERMINAL_FAILURES.includes(data.status)) {
+          clearInterval(pollInterval);
+          const detail = data.error && data.error.message ? data.error.message : 'no details available';
+          statusEl.textContent = \`Trial \${data.status}: \${detail}\`;
         } else if (attempts > 30) {
           clearInterval(pollInterval);
-          document.getElementById('status').textContent = 'Trial timeout';
+          statusEl.textContent = \`Gave up waiting - trial still \${lastStatus}\`;
+        } else {
+          statusEl.textContent = \`Trial in session (\${lastStatus})...\`;
         }
       }, 2000);
+    }
+
+    async function renderTrialResult(output) {
+      // The workflow returns {prosecution, defense, verdict}. If the runtime didn't
+      // surface it, the instance is done writing, so the newest verdict is this one.
+      const result = output && output.verdict
+        ? output
+        : await fetch('/verdict').then(r => r.json());
+
+      document.getElementById('status').textContent = 'Trial complete';
+      document.getElementById('prosecution-arg').textContent = result.prosecution;
+      document.getElementById('defense-arg').textContent = result.defense;
+      document.getElementById('verdict-text').textContent = result.verdict;
+      await loadVerdictHistory();
     }
 
     async function loadVerdictHistory() {
