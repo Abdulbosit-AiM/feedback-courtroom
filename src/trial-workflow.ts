@@ -2,6 +2,16 @@ import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent } from 'cloudflare:work
 
 const MODEL = '@cf/meta/llama-3-8b-instruct';
 
+// The whole cluster is pasted into three prompts, and llama-3-8b-instruct has an
+// 8k context. Bound the evidence so a large selection can't silently blow past it
+// and truncate the arguments instead. Reported back to the caller, never silent.
+const MAX_ITEMS = 20;
+
+// An empty `ids` means "everything" - selection is a filter, not a requirement.
+export interface TrialParams {
+  ids: number[];
+}
+
 export interface Env {
   DB: D1Database;
   AI: {
@@ -10,7 +20,7 @@ export interface Env {
       options: { messages: Array<{ role: string; content: string }> }
     ): Promise<{ response: string }>;
   };
-  TRIAL_WORKFLOW: Workflow;
+  TRIAL_WORKFLOW: Workflow<TrialParams>;
 }
 
 const PRIORITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const;
@@ -37,15 +47,39 @@ function parseJudgment(raw: string): Judgment {
   };
 }
 
-export class TrialWorkflow extends WorkflowEntrypoint<Env> {
-  async run(event: WorkflowEvent<{}>, step: WorkflowStep) {
+export class TrialWorkflow extends WorkflowEntrypoint<Env, TrialParams> {
+  async run(event: WorkflowEvent<TrialParams>, step: WorkflowStep) {
 
-    const feedback = await step.do('fetch feedback cluster', async () => {
-      const result = await this.env.DB.prepare(
-        'SELECT text FROM feedback_items LIMIT 5'
-      ).all();
-      return result.results.map((r: any) => r.text).join('\n- ');
+    const evidence = await step.do('fetch feedback cluster', async () => {
+      const ids = event.payload?.ids ?? [];
+
+      // Fetch one more than the cap so we can tell "exactly at the limit" from
+      // "there was more we left out" without a second COUNT query.
+      const limit = MAX_ITEMS + 1;
+      const query = ids.length > 0
+        ? `SELECT text FROM feedback_items WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id LIMIT ?`
+        : 'SELECT text FROM feedback_items ORDER BY id LIMIT ?';
+
+      const result = await this.env.DB.prepare(query).bind(...ids, limit).all();
+      const rows = result.results.map((r: any) => r.text);
+
+      // Nothing to try - an empty table, or IDs that were deleted between the
+      // click and the fetch. Fail loudly; /trial-status surfaces the message.
+      if (rows.length === 0) {
+        throw new Error(
+          ids.length > 0
+            ? 'The selected feedback no longer exists'
+            : 'There is no feedback to put on trial'
+        );
+      }
+
+      const truncated = rows.length > MAX_ITEMS;
+      const used = truncated ? rows.slice(0, MAX_ITEMS) : rows;
+
+      return { text: used.join('\n- '), itemCount: used.length, truncated };
     });
+
+    const feedback = evidence.text;
 
     const prosecution = await step.do('prosecution argues', async () => {
       const response = await this.env.AI.run(MODEL, {
@@ -103,6 +137,12 @@ ${defense}`
       return verdictText;
     });
 
-    return { prosecution, defense, verdict };
+    return {
+      prosecution,
+      defense,
+      verdict,
+      itemCount: evidence.itemCount,
+      truncated: evidence.truncated,
+    };
   }
 }

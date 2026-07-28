@@ -46,6 +46,24 @@ function parseCSV(content: string): Array<{text: string, source: string}> {
   }).filter(item => item.text && item.text.length > 0);
 }
 
+// Both /delete-feedback and /run-trial take a list of row IDs from the browser.
+// Anything that isn't a whole number is dropped rather than reaching a bind().
+async function readIds(request: Request): Promise<number[]> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return [];
+  }
+
+  const ids = (body as { ids?: unknown })?.ids;
+  if (!Array.isArray(ids)) return [];
+
+  return ids
+    .map((id) => (typeof id === 'number' ? id : Number(id)))
+    .filter((id) => Number.isInteger(id));
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -102,10 +120,9 @@ export default {
     }
 
     if (url.pathname === '/delete-feedback' && request.method === 'POST') {
-      const body = await request.json();
-      const ids = body.ids;
-      
-      if (ids && ids.length > 0) {
+      const ids = await readIds(request);
+
+      if (ids.length > 0) {
         const placeholders = ids.map(() => '?').join(',');
         await env.DB.prepare(
           `DELETE FROM feedback_items WHERE id IN (${placeholders})`
@@ -121,7 +138,9 @@ export default {
     }
 
     if (url.pathname === '/run-trial' && request.method === 'POST') {
-      const instance = await env.TRIAL_WORKFLOW.create();
+      // No selection means try everything; the workflow caps the evidence.
+      const ids = await readIds(request);
+      const instance = await env.TRIAL_WORKFLOW.create({ params: { ids } });
       return Response.json({ 
         status: 'Trial initiated',
         instanceId: instance.id 
@@ -330,7 +349,7 @@ function getHTML() {
   </div>
 
   <div class="feedback-list">
-    <div class="label">Current Evidence Cluster (<span id="item-count">0</span> items)</div>
+    <div class="label">Current Evidence Cluster (<span id="item-count">0</span> items<span id="selection-count"></span>)</div>
     <div class="management-bar">
       <button onclick="selectAll()">Select All</button>
       <button onclick="deselectAll()">Deselect All</button>
@@ -388,9 +407,21 @@ function getHTML() {
     let currentPage = 1;
     let pageSize = 5;
 
+    // Checkboxes only exist for the current page and are destroyed on every
+    // re-render, so the DOM can't be the source of truth - a selection made on
+    // page 1 has to survive a trip to page 3 and back.
+    const selectedIds = new Set();
+
     async function loadFeedback() {
       const res = await fetch('/feedback');
       feedbackData = await res.json();
+
+      // Drop selections for rows that no longer exist (deleted here or elsewhere).
+      const live = new Set(feedbackData.map(item => item.id));
+      for (const id of selectedIds) {
+        if (!live.has(id)) selectedIds.delete(id);
+      }
+
       renderFeedback();
     }
 
@@ -423,7 +454,8 @@ function getHTML() {
       const nextBtn = document.getElementById('next-btn');
       
       countEl.textContent = feedbackData.length;
-      
+      updateSelectionCount();
+
       if (feedbackData.length === 0) {
         container.innerHTML = '<div>No feedback submitted yet</div>';
         pageInfo.textContent = 'Page 0 of 0';
@@ -445,7 +477,9 @@ function getHTML() {
         const needsExpand = item.text.length > 300;
         return \`
           <div class="feedback-item">
-            <input type="checkbox" class="feedback-checkbox" data-id="\${item.id}">
+            <input type="checkbox" class="feedback-checkbox" data-id="\${item.id}"
+                   \${selectedIds.has(item.id) ? 'checked' : ''}
+                   onchange="toggleSelection(\${item.id}, this.checked)">
             <div style="flex: 1;">
               <div class="feedback-text \${needsExpand ? 'collapsed' : ''}" id="text-\${item.id}">
                 "\${item.text}" <br><i>Source: \${item.source}</i>
@@ -464,18 +498,38 @@ function getHTML() {
       btn.textContent = el.classList.contains('collapsed') ? 'Expand' : 'Collapse';
     }
 
+    // Updated in place rather than by re-rendering, so ticking a box doesn't
+    // collapse whatever the reader had expanded.
+    function updateSelectionCount() {
+      document.getElementById('selection-count').textContent =
+        selectedIds.size > 0 ? \`, \${selectedIds.size} selected\` : '';
+    }
+
+    function toggleSelection(id, checked) {
+      if (checked) {
+        selectedIds.add(id);
+      } else {
+        selectedIds.delete(id);
+      }
+      updateSelectionCount();
+    }
+
+    // Select All means all of it, not just the page you happen to be looking at.
     function selectAll() {
+      feedbackData.forEach(item => selectedIds.add(item.id));
       document.querySelectorAll('.feedback-checkbox').forEach(cb => cb.checked = true);
+      updateSelectionCount();
     }
 
     function deselectAll() {
+      selectedIds.clear();
       document.querySelectorAll('.feedback-checkbox').forEach(cb => cb.checked = false);
+      updateSelectionCount();
     }
 
     async function deleteSelected() {
-      const selected = Array.from(document.querySelectorAll('.feedback-checkbox:checked'))
-        .map(cb => parseInt(cb.dataset.id));
-      
+      const selected = [...selectedIds];
+
       if (selected.length === 0) {
         alert('No items selected');
         return;
@@ -494,22 +548,41 @@ function getHTML() {
 
     async function clearAll() {
       if (!confirm('Clear ALL feedback items?')) return;
-      
+
       await fetch('/clear-all-feedback', { method: 'POST' });
+      selectedIds.clear();
       currentPage = 1;
       await loadFeedback();
     }
 
     const TERMINAL_FAILURES = ['errored', 'terminated'];
 
+    // How many items the last trial was asked to judge, so the status line can
+    // say when the workflow's cap meant it judged fewer.
+    let requestedItemCount = 0;
+
     async function runTrial() {
       const statusEl = document.getElementById('status');
+
+      if (feedbackData.length === 0) {
+        statusEl.textContent = 'Nothing to try - submit some feedback first';
+        return;
+      }
+
+      // Tick nothing and the whole cluster goes on trial; a selection narrows it.
+      const ids = [...selectedIds];
+      requestedItemCount = ids.length || feedbackData.length;
+
       statusEl.textContent = 'Convening trial...';
       document.getElementById('prosecution-arg').textContent = 'Preparing arguments...';
       document.getElementById('defense-arg').textContent = 'Preparing arguments...';
       document.getElementById('verdict-text').textContent = 'Deliberating...';
 
-      const started = await fetch('/run-trial', { method: 'POST' }).then(r => r.json());
+      const started = await fetch('/run-trial', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids })
+      }).then(r => r.json());
       if (!started.instanceId) {
         statusEl.textContent = 'Could not start the trial';
         return;
@@ -541,6 +614,16 @@ function getHTML() {
       }, 2000);
     }
 
+    // Say what was actually judged. A cap that quietly drops evidence is the same
+    // bug as the old hardcoded limit, so when it bites it has to be visible.
+    function trialSummary(result) {
+      if (typeof result.itemCount !== 'number') return 'Trial complete';
+      if (result.truncated && requestedItemCount > result.itemCount) {
+        return \`Trial complete - judged \${result.itemCount} of \${requestedItemCount} items (capped)\`;
+      }
+      return \`Trial complete - judged \${result.itemCount} item\${result.itemCount === 1 ? '' : 's'}\`;
+    }
+
     async function renderTrialResult(output) {
       // The workflow returns {prosecution, defense, verdict}. If the runtime didn't
       // surface it, the instance is done writing, so the newest verdict is this one.
@@ -548,7 +631,7 @@ function getHTML() {
         ? output
         : await fetch('/verdict').then(r => r.json());
 
-      document.getElementById('status').textContent = 'Trial complete';
+      document.getElementById('status').textContent = trialSummary(result);
       document.getElementById('prosecution-arg').textContent = result.prosecution;
       document.getElementById('defense-arg').textContent = result.defense;
       document.getElementById('verdict-text').textContent = result.verdict;

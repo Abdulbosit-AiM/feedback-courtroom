@@ -30,12 +30,16 @@ The UI tracks each trial by its Workflow instance ID rather than watching the ve
 table, so concurrent or back-to-back trials can't show each other's results, and a
 failed workflow reports its error instead of silently timing out.
 
+Trials run on the feedback you tick. Selection is held in the page rather than in the
+checkboxes themselves, so it survives paging — you can pick items on page 1 and page 4
+and try them together, and **Select All** covers the whole cluster, not just the visible
+page. Ticking nothing puts everything on trial, so the button still works without
+choosing anything first. Because the entire cluster is pasted into three prompts and the
+model's context is 8k, the workflow judges at most 20 items; when that bites, the status
+line says how many of how many were judged rather than dropping the rest quietly.
+
 **Not yet implemented:**
 
-- **Trials ignore your selection.** The workflow always runs
-  `SELECT text FROM feedback_items LIMIT 5` with no `ORDER BY` and no parameters passed
-  to `TRIAL_WORKFLOW.create()`. The checkboxes in the UI only drive delete. Feedback
-  beyond those 5 arbitrary rows never reaches the AI.
 - **Tests are untouched template scaffolding.** `test/index.spec.ts` still asserts the
   `create-cloudflare` "Hello World!" snapshots and fails. There is no coverage of
   `parseCSV`, the routes, or the workflow.
@@ -106,7 +110,7 @@ CREATE TABLE verdicts (
 | `/feedback` | GET | All feedback items as JSON |
 | `/delete-feedback` | POST | Delete by ID — `{"ids": [1, 2]}` |
 | `/clear-all-feedback` | POST | Delete every feedback item |
-| `/run-trial` | POST | Start a `TrialWorkflow` instance, returns its `instanceId` |
+| `/run-trial` | POST | Start a `TrialWorkflow` instance, returns its `instanceId`. Optional `{"ids": [1, 2]}` limits the trial to those items; omit or send `[]` to try everything |
 | `/trial-status` | GET | Status and result of one instance — `?id=<instanceId>` |
 | `/verdict` | GET | The most recent verdict |
 | `/verdicts` | GET | Full verdict history |
